@@ -1,49 +1,93 @@
 const express = require('express');
-const app = express();
-const port = 3000;
 const mongoose = require('mongoose');
 const dotenv = require('dotenv');
 
-// User schema/model for MongoDB
-const userSchema = new mongoose.Schema({
-  name: { type: String, required: true }
-});
-const User = mongoose.model('User', userSchema);
-
-
 dotenv.config();
 
-mongoose.connect(process.env.MONGO_URI).then(() => {
-  console.log('Connected to MongoDB');
-}).catch((err) => {
-  console.error('Error connecting to MongoDB:', err);
-});
+const app = express();
+const port = process.env.PORT || 3000;
 
 app.use(express.json());
+
+const appMeta = {
+  service: 'api-users',
+  author: {
+    name: 'Acioli, Wilson',
+    github: 'acioliwilson',
+  },
+};
+
+const userSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, trim: true },
+  },
+  {
+    timestamps: true,
+  }
+);
+
+const User = mongoose.models.User || mongoose.model('User', userSchema);
+
+let isConnected = false;
+
+async function connectDB() {
+  if (isConnected && mongoose.connection.readyState === 1) {
+    return mongoose.connection;
+  }
+
+  if (!process.env.MONGO_URI) {
+    throw new Error('MONGO_URI is not defined');
+  }
+
+  try {
+    const conn = await mongoose.connect(process.env.MONGO_URI, {
+      serverSelectionTimeoutMS: 10000,
+    });
+
+    isConnected = conn.connections[0].readyState === 1;
+    console.log('Connected to MongoDB');
+
+    return conn;
+  } catch (error) {
+    isConnected = false;
+    console.error('Error connecting to MongoDB:', error.message);
+    throw error;
+  }
+}
+
+function getDbStatus() {
+  const dbStates = {
+    0: 'disconnected',
+    1: 'connected',
+    2: 'connecting',
+    3: 'disconnecting',
+  };
+
+  const readyState = mongoose.connection.readyState;
+
+  return {
+    readyState,
+    status: dbStates[readyState] || 'unknown',
+  };
+}
 
 app.get('/health', async (req, res) => {
   const startedAt = process.hrtime.bigint();
 
   try {
-    const dbStates = {
-      0: 'disconnected',
-      1: 'connected',
-      2: 'connecting',
-      3: 'disconnecting',
-    };
+    try {
+      await connectDB();
+    } catch (dbError) {
+      console.error('Health check DB connection failed:', dbError.message);
+    }
 
-    const dbReadyState = mongoose.connection.readyState;
-    const dbStatus = dbStates[dbReadyState] || 'unknown';
+    const { readyState, status: dbStatus } = getDbStatus();
     const memoryUsage = process.memoryUsage();
 
     const payload = {
-      status: dbReadyState === 1 ? 'ok' : 'degraded',
+      status: readyState === 1 ? 'ok' : 'degraded',
       timestamp: new Date().toISOString(),
-      service: 'api-users',
-      author: {
-        name: 'Acioli, Wilson',
-        github: 'acioliwilson',
-      },
+      ...appMeta,
       environment: process.env.NODE_ENV || 'development',
       uptime: {
         seconds: Math.floor(process.uptime()),
@@ -66,12 +110,9 @@ app.get('/health', async (req, res) => {
 
     const endedAt = process.hrtime.bigint();
     const responseTimeMs = Number(endedAt - startedAt) / 1e6;
-
     payload.responseTimeMs = Number(responseTimeMs.toFixed(2));
 
-    const httpStatus = dbReadyState === 1 ? 200 : 503;
-
-    return res.status(httpStatus).json(payload);
+    return res.status(readyState === 1 ? 200 : 503).json(payload);
   } catch (error) {
     const endedAt = process.hrtime.bigint();
     const responseTimeMs = Number(endedAt - startedAt) / 1e6;
@@ -79,11 +120,7 @@ app.get('/health', async (req, res) => {
     return res.status(500).json({
       status: 'error',
       timestamp: new Date().toISOString(),
-      service: 'api-users',
-      author: {
-        name: 'Acioli, Wilson',
-        github: 'acioliwilson',
-      },
+      ...appMeta,
       message: 'Health check failed',
       error: error.message,
       responseTimeMs: Number(responseTimeMs.toFixed(2)),
@@ -91,71 +128,92 @@ app.get('/health', async (req, res) => {
   }
 });
 
-app.get('/users', async (req, res) => {
+app.get('/users', async (req, res, next) => {
   try {
-    // fetch users from the database asynchronously
-    const users = await User.find().select('name');
-    res.json(users);
+    await connectDB();
+
+    const users = await User.find({}, 'name').lean();
+    return res.json(users);
   } catch (error) {
-    console.error('Error fetching users:', error);
-    res.status(500).json({ error: 'Internal Server Error' });
+    console.error('Error fetching users:', error.message);
+    return next(error);
   }
 });
 
-app.post('/users', async (req, res) => {
+app.post('/users', async (req, res, next) => {
   try {
+    await connectDB();
+
     const { name } = req.body;
-    if (!name) {
+
+    if (!name || typeof name !== 'string' || !name.trim()) {
       return res.status(400).json({ error: 'Name is required' });
     }
-    // create a new user in the database asynchronously
-    const newUser = new User({ name });
-    await newUser.save();
-    res.status(201).json(newUser);
+
+    const newUser = await User.create({ name: name.trim() });
+    return res.status(201).json(newUser);
   } catch (error) {
-    console.error('Error creating user:', error);
-    res.status(500).json({ error: 'Internal Server Error' });
+    console.error('Error creating user:', error.message);
+    return next(error);
   }
 });
 
-app.get('/users/:id', async (req, res) => {
+app.get('/users/count', async (req, res, next) => {
   try {
+    await connectDB();
+
+    const userCount = await User.countDocuments();
+    return res.json({ count: userCount });
+  } catch (error) {
+    console.error('Error counting users:', error.message);
+    return next(error);
+  }
+});
+
+app.get('/users/:id', async (req, res, next) => {
+  try {
+    await connectDB();
+
     const userId = req.params.id;
-    // fetch a single user by ID from the database asynchronously
-    const user = await User.findById(userId).select('name');
+
+    if (!mongoose.Types.ObjectId.isValid(userId)) {
+      return res.status(400).json({ error: 'Invalid user ID' });
+    }
+
+    const user = await User.findById(userId, 'name').lean();
+
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
     }
-    res.json(user);
+
+    return res.json(user);
   } catch (error) {
-    console.error('Error fetching user:', error);
-    res.status(500).json({ error: 'Internal Server Error' });
+    console.error('Error fetching user:', error.message);
+    return next(error);
   }
 });
 
-app.delete('/users/:id', async (req, res) => {
+app.delete('/users/:id', async (req, res, next) => {
   try {
+    await connectDB();
+
     const userId = req.params.id;
-    // delete a user by ID from the database asynchronously
+
+    if (!mongoose.Types.ObjectId.isValid(userId)) {
+      return res.status(400).json({ error: 'Invalid user ID' });
+    }
+
     const deletedUser = await User.findByIdAndDelete(userId);
+
     if (!deletedUser) {
       return res.status(404).json({ error: 'User not found' });
     }
-    res.json({ message: 'User deleted successfully' });
+
+    return res.json({ message: 'User deleted successfully' });
   } catch (error) {
-    console.error('Error deleting user:', error);
-    res.status(500).json({ error: 'Internal Server Error' });
+    console.error('Error deleting user:', error.message);
+    return next(error);
   }
-});
-
-app.get('/error', (req, res) => {
-  throw new Error('This is a test error');
-});
-
-// Global error handler
-app.use((err, req, res, next) => {
-  console.error('Unhandled error:', err);
-  res.status(500).json({ error: 'Internal Server Error' });
 });
 
 app.get('/slow', (req, res) => {
@@ -164,15 +222,24 @@ app.get('/slow', (req, res) => {
   }, 5000);
 });
 
-app.get('/users/count', async (req, res) => {
-  try {
-    // count the number of users in the database asynchronously
-    const userCount = await User.countDocuments();
-    res.json({ count: userCount });
-  } catch (error) {
-    console.error('Error counting users:', error);
-    res.status(500).json({ error: 'Internal Server Error' });
+app.get('/error', (req, res, next) => {
+  next(new Error('This is a test error'));
+});
+
+app.use((err, req, res, next) => {
+  console.error('Unhandled error:', err.message);
+
+  if (res.headersSent) {
+    return next(err);
   }
+
+  return res.status(500).json({
+    error: 'Internal Server Error',
+    message:
+      process.env.NODE_ENV === 'production'
+        ? 'Something went wrong'
+        : err.message,
+  });
 });
 
 app.listen(port, () => {
