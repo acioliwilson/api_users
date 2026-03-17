@@ -21,8 +21,74 @@ mongoose.connect(process.env.MONGO_URI).then(() => {
 
 app.use(express.json());
 
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok' });
+app.get('/health', async (req, res) => {
+  const startedAt = process.hrtime.bigint();
+
+  try {
+    const dbStates = {
+      0: 'disconnected',
+      1: 'connected',
+      2: 'connecting',
+      3: 'disconnecting',
+    };
+
+    const dbReadyState = mongoose.connection.readyState;
+    const dbStatus = dbStates[dbReadyState] || 'unknown';
+    const memoryUsage = process.memoryUsage();
+
+    const payload = {
+      status: dbReadyState === 1 ? 'ok' : 'degraded',
+      timestamp: new Date().toISOString(),
+      service: 'api-users',
+      author: {
+        name: 'Acioli, Wilson',
+        github: 'acioliwilson',
+      },
+      environment: process.env.NODE_ENV || 'development',
+      uptime: {
+        seconds: Math.floor(process.uptime()),
+        human: `${Math.floor(process.uptime() / 60)}m ${Math.floor(process.uptime() % 60)}s`,
+      },
+      database: {
+        status: dbStatus,
+      },
+      system: {
+        nodeVersion: process.version,
+        platform: process.platform,
+        memory: {
+          rss: memoryUsage.rss,
+          heapTotal: memoryUsage.heapTotal,
+          heapUsed: memoryUsage.heapUsed,
+          external: memoryUsage.external,
+        },
+      },
+    };
+
+    const endedAt = process.hrtime.bigint();
+    const responseTimeMs = Number(endedAt - startedAt) / 1e6;
+
+    payload.responseTimeMs = Number(responseTimeMs.toFixed(2));
+
+    const httpStatus = dbReadyState === 1 ? 200 : 503;
+
+    return res.status(httpStatus).json(payload);
+  } catch (error) {
+    const endedAt = process.hrtime.bigint();
+    const responseTimeMs = Number(endedAt - startedAt) / 1e6;
+
+    return res.status(500).json({
+      status: 'error',
+      timestamp: new Date().toISOString(),
+      service: 'api-users',
+      author: {
+        name: 'Acioli, Wilson',
+        github: 'acioliwilson',
+      },
+      message: 'Health check failed',
+      error: error.message,
+      responseTimeMs: Number(responseTimeMs.toFixed(2)),
+    });
+  }
 });
 
 app.get('/users', async (req, res) => {
